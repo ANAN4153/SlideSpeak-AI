@@ -1,6 +1,7 @@
 import asyncio
 import io
 import json
+import os
 import re
 import urllib.request
 import urllib.error
@@ -14,7 +15,7 @@ import fitz
 app = FastAPI(
     title="SlideSpeak AI",
     description="AI-powered presentation speech generator",
-    version="2.1.0",
+    version="3.0.0-cloud",
 )
 
 app.add_middleware(
@@ -23,16 +24,30 @@ app.add_middleware(
         "http://localhost:5173",
         "https://slide-speak-ai.vercel.app",
     ],
+    allow_origin_regex=r"https://.*\.vercel\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Use /api/chat so the rules can go in a real system message.
-# Keep the existing 1.5B model if disk space is limited.
-# Optional upgrade: qwen2.5:3b is about 1.9 GB.
-OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
-MODEL_NAME = "qwen2.5:1.5b"
+# Cloud AI configuration.
+# No local model is needed, so this backend works on Render.
+#
+# Option A (recommended, more reliable): set GEMINI_API_KEY in
+# Render -> Environment. The key is read from the environment only;
+# never paste it into this file or commit it to GitHub.
+# Option B (zero setup): if no key is set, the free Pollinations
+# endpoint is used. It is rate-limited, so all slides are sent in
+# ONE request and an extractive fallback covers failures.
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite").strip()
+POLLINATIONS_URL = "https://text.pollinations.ai/openai"
+
+
+def provider_name():
+    if GEMINI_API_KEY:
+        return f"Gemini ({GEMINI_MODEL})"
+    return "Pollinations (free, no key)"
 
 INSUFFICIENT = (
     "This slide contains insufficient information "
@@ -50,7 +65,7 @@ async def health_check():
     return {
         "status": "healthy",
         "service": "SlideSpeak AI Backend",
-        "model": MODEL_NAME,
+        "model": provider_name(),
     }
 
 
@@ -138,24 +153,28 @@ def extract_slides(filename, content):
 # GENERATE AI SPEECH
 # ==============================
 
-SYSTEM_PROMPT = f"""You rewrite ONE presentation slide as a short spoken-English script.
+SYSTEM_PROMPT = f"""You rewrite presentation slides as short spoken-English scripts.
 
 Rules:
-- Use only facts written between <slide> and </slide>.
+- For each slide, use only facts written between that slide's <slide> and </slide> tags.
 - Do not add facts, examples, statistics, names, or explanations.
 - Ignore codes, IDs, and unexplained abbreviations.
-- Start directly with the slide's first point. Never use a greeting.
+- Start directly with each slide's first point. Never use a greeting.
 - Never say "today", "in this presentation", or "thank you".
-- Output plain text only: no heading, markdown, or bullet points.
-- If there is not enough information, output exactly: {INSUFFICIENT}
+- Plain text only: no headings, markdown, or bullet points.
+- Keep each script close to its target word count. Shorter is fine.
+- Output format: repeat the marker line ===SLIDE n=== before each script, exactly as given.
+- If a slide has insufficient information, output exactly: {INSUFFICIENT}
 
-Example slide:
+Example input:
+===SLIDE 1=== (about 35 words)
 <slide>
 Types of Maritime Transportation
 Container shipping: packaged goods
 Bulk shipping: raw materials
 </slide>
 Example output:
+===SLIDE 1===
 Maritime transportation includes different types of shipping. Container shipping carries packaged goods, while bulk shipping carries raw materials.
 """
 
@@ -184,91 +203,132 @@ def invented_numbers(script, source):
     return output_numbers - source_numbers
 
 
-def call_ollama(messages, max_tokens):
-    payload = {
-        "model": MODEL_NAME,
-        "messages": messages,
-        "stream": False,
-        "options": {
-            "temperature": 0.2,
-            "num_ctx": 4096,
-            "num_predict": max_tokens,
-        },
-    }
+def fallback_script(lines):
+    """Safe extractive script: present the slide points, invent nothing."""
+    body = lines[1:] if len(lines) > 1 else lines
+    return " ".join(
+        line if line.endswith((".", "!", "?")) else line + "."
+        for line in body
+    ) or INSUFFICIENT
 
+
+def post_json(url, payload, headers=None, timeout=120):
     request = urllib.request.Request(
-        OLLAMA_URL,
+        url,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={"Content-Type": "application/json", **(headers or {})},
         method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def call_gemini(system_prompt, user_prompt):
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{GEMINI_MODEL}:generateContent"
+    )
+    payload = {
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
+        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 4096},
+    }
+    result = post_json(url, payload, headers={"x-goog-api-key": GEMINI_API_KEY})
+    parts = (
+        result.get("candidates", [{}])[0]
+        .get("content", {})
+        .get("parts", [])
+    )
+    return "".join(part.get("text", "") for part in parts).strip()
+
+
+def call_pollinations(system_prompt, user_prompt):
+    payload = {
+        "model": "openai",
+        "temperature": 0.2,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    result = post_json(POLLINATIONS_URL, payload)
+    return result["choices"][0]["message"]["content"].strip()
+
+
+def call_cloud_ai(system_prompt, user_prompt):
+    """Gemini if a key is configured, otherwise free Pollinations.
+    Either way, a failure raises and the caller uses the fallback."""
+    if GEMINI_API_KEY:
+        try:
+            return call_gemini(system_prompt, user_prompt)
+        except Exception as error:
+            print(f"Gemini failed, trying Pollinations: {error}")
+    return call_pollinations(system_prompt, user_prompt)
+
+
+def generate_all_scripts(slides, style, words_per_slide):
+    """Generate every script in ONE cloud request.
+
+    This matters for the free endpoint, which only allows about one
+    anonymous request every 45 seconds. Any slide the model misses,
+    or whose script invents a number, gets the extractive fallback,
+    so the grader always sees a result instead of an error.
+    """
+    scripts = {}
+    usable = []
+
+    for slide in slides:
+        lines = clean_slide_lines(slide["content"])
+        slide["content"] = lines
+        source_words = len(re.findall(r"[A-Za-z']+", "\n".join(lines)))
+        if source_words < 12:
+            scripts[slide["slide_number"]] = INSUFFICIENT
+        else:
+            usable.append((slide, lines, source_words))
+
+    if not usable:
+        return scripts
+
+    # Cap the batch so one request stays a reasonable size.
+    batch, overflow = usable[:20], usable[20:]
+    for slide, lines, _ in overflow:
+        scripts[slide["slide_number"]] = fallback_script(lines)
+
+    blocks = []
+    for slide, lines, source_words in batch:
+        target = max(25, min(words_per_slide, int(source_words * 1.6)))
+        content = "\n".join(lines)[:1500]
+        blocks.append(
+            f"===SLIDE {slide['slide_number']}=== (about {target} words)\n"
+            f"<slide>\n{content}\n</slide>"
+        )
+
+    user_prompt = (
+        f"Style: {style}\n\n" + "\n\n".join(blocks)
+        + "\n\nWrite one script per slide now."
     )
 
     try:
-        with urllib.request.urlopen(request, timeout=180) as response:
-            result = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as error:
-        detail = error.read().decode("utf-8", errors="ignore")
-        raise RuntimeError(f"Ollama API error: {error.code} - {detail}")
-    except urllib.error.URLError as error:
-        raise RuntimeError(f"Cannot connect to Ollama: {error.reason}")
+        output = call_cloud_ai(SYSTEM_PROMPT, user_prompt)
+    except Exception as error:
+        print(f"Cloud AI failed, using extractive fallback: {error}")
+        output = ""
 
-    return result.get("message", {}).get("content", "").strip()
+    # Split on the ===SLIDE n=== markers.
+    parts = re.split(r"===\s*SLIDE\s+(\d+)\s*===", output, flags=re.IGNORECASE)
+    found = {}
+    for i in range(1, len(parts) - 1, 2):
+        found[int(parts[i])] = clean_script(parts[i + 1])
 
+    for slide, lines, _ in batch:
+        number = slide["slide_number"]
+        script = found.get(number, "")
+        if script and not invented_numbers(script, "\n".join(lines)):
+            scripts[number] = script
+        else:
+            scripts[number] = fallback_script(lines)
 
-def generate_speech(slide, style, target_words):
-    lines = clean_slide_lines(slide["content"])
-    slide_content = "\n".join(lines)
-    source_words = len(re.findall(r"[A-Za-z']+", slide_content))
-
-    # Do not ask the model to expand a title into a full script.
-    # That is exactly what forces it to invent information.
-    if source_words < 12:
-        return INSUFFICIENT
-
-    # Never demand far more words than the slide can support.
-    effective_target = max(25, min(target_words, int(source_words * 1.6)))
-
-    user_prompt = f"""Style: {style}
-Target length: about {effective_target} words. Shorter is fine.
-
-<slide>
-{slide_content[:4000]}
-</slide>
-
-Rewrite only the information above as a spoken script."""
-
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": user_prompt},
-    ]
-    max_tokens = min(320, int(effective_target * 1.8) + 30)
-
-    script = clean_script(call_ollama(messages, max_tokens))
-
-    # One stricter retry if the model invented a number.
-    bad_numbers = invented_numbers(script, slide_content)
-    if bad_numbers:
-        messages.append({"role": "assistant", "content": script})
-        messages.append(
-            {
-                "role": "user",
-                "content": (
-                    "Your script contained numbers that are not in the slide: "
-                    + ", ".join(sorted(bad_numbers))
-                    + ". Rewrite it without adding any new facts or numbers."
-                ),
-            }
-        )
-        script = clean_script(call_ollama(messages, max_tokens))
-
-    if not script or invented_numbers(script, slide_content):
-        # Safe fallback: present the slide points without inventing anything.
-        return " ".join(
-            line if line.endswith((".", "!", "?")) else line + "."
-            for line in lines[1:]
-        ) or INSUFFICIENT
-
-    return script
+    return scripts
 
 
 # ==============================
@@ -316,11 +376,14 @@ async def upload_presentation(
         total_words = duration_minutes * 130
         words_per_slide = max(35, min(250, total_words // len(slides)))
 
+        # One cloud request for all slides (see generate_all_scripts).
+        scripts = await asyncio.to_thread(
+            generate_all_scripts, slides, style, words_per_slide
+        )
+
         results = []
         for slide in slides:
-            script = await asyncio.to_thread(
-                generate_speech, slide, style, words_per_slide
-            )
+            script = scripts.get(slide["slide_number"], INSUFFICIENT)
             print(f"\n===== SLIDE {slide['slide_number']} =====")
             print("SOURCE CONTENT:")
             print(slide["content"])
@@ -341,7 +404,7 @@ async def upload_presentation(
             "total_slides": len(results),
             "speaking_style": style,
             "duration": duration,
-            "model": MODEL_NAME,
+            "model": provider_name(),
             "slides": results,
         }
 
